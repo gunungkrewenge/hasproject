@@ -973,27 +973,13 @@ def prepare_and_build_ffmpeg(cfg, text_syncer, progress_path, dry_run=False):
         abr_val = "128k" if abr == "source" else (abr if str(abr).endswith("k") else f"{abr}k")
         cmd += ["-c:a", "aac", "-b:a", abr_val, "-ar", "44100", "-ac", "2"]
 
-    # Output target(s) with non-blocking FIFO thread buffer to prevent RTMP stalls from expiring HLS segments
-    caps = {"fifo_muxer": True} if dry_run else probe_ffmpeg_caps()
-    cmd += ["-max_muxing_queue_size", "2048", "-avoid_negative_ts", "make_zero"]
+    # Output target(s): direct FLV (100% compatible with fMP4/CMAF avc1 copy on FFmpeg 9.1) + large muxing queue
+    cmd += ["-max_muxing_queue_size", "4096", "-avoid_negative_ts", "make_zero"]
     if len(targets) == 1:
-        if caps.get("fifo_muxer"):
-            cmd += [
-                "-flags", "+global_header",
-                "-f", "fifo",
-                "-fifo_format", "flv",
-                "-format_opts", "flvflags=no_duration_filesize",
-                "-queue_size", "1024",
-                "-drop_pkts_on_overflow", "1",
-                "-attempt_recovery", "1",
-                "-recovery_wait_time", "1",
-                targets[0],
-            ]
-        else:
-            cmd += ["-flvflags", "no_duration_filesize", "-f", "flv", targets[0]]
+        cmd += ["-flvflags", "no_duration_filesize", "-f", "flv", targets[0]]
     else:
         tee_entries = [f"[f=flv:onfail=ignore]{escape_tee_url(u)}" for u in targets]
-        cmd += ["-flags", "+global_header", "-f", "tee", "|".join(tee_entries)]
+        cmd += ["-flags", "+global_header", "-tag:v", "0", "-tag:a", "0", "-f", "tee", "|".join(tee_entries)]
 
     mode_label = "COPY" if (can_video_copy and can_audio_copy) else ("V-COPY/A-ENC" if can_video_copy else "ENCODE")
     meta = {
