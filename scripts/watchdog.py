@@ -546,7 +546,7 @@ def add_input_flags(cmd, path_or_url, is_live, loop_vod, headers_dict, reconnect
         cmd += ["-re"]
         if loop_vod:
             cmd += ["-stream_loop", "-1"]
-    cmd += ["-thread_queue_size", "512", "-i", path_or_url]
+    cmd += ["-i", path_or_url]
 
 
 def build_audio_filter_chain(in_label, out_label, mixer):
