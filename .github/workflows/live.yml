@@ -1,0 +1,98 @@
+name: HasProject Live Stream
+
+on:
+  workflow_dispatch:
+    inputs:
+      gist_id:
+        description: 'Secret Gist ID (Encrypted Payload)'
+        required: true
+        type: string
+      ffmpeg_engine:
+        description: 'FFmpeg Engine (btbn_9.1, btbn_7.1, btbn_master, ppa)'
+        required: false
+        default: 'btbn_9.1'
+        type: string
+      ppa_name:
+        description: 'Custom PPA (when ffmpeg_engine == ppa)'
+        required: false
+        default: 'ppa:ubuntuhandbook1/ffmpeg9'
+        type: string
+
+concurrency:
+  group: hasproject-live-${{ inputs.gist_id }}
+  cancel-in-progress: false
+
+jobs:
+  stream:
+    runs-on: ubuntu-latest
+    timeout-minutes: 358
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Install Fonts, Python Deps & yt-dlp (2026 Full Support)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq fonts-dejavu-core fontconfig xz-utils curl ca-certificates
+          python3 -m pip install -q --upgrade cryptography requests "yt-dlp[default,curl-cffi]" || python3 -m pip install -q --upgrade cryptography requests yt-dlp
+          if ! command -v yt-dlp >/dev/null 2>&1; then
+            sudo curl -fsSL https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp -o /usr/local/bin/yt-dlp
+            sudo chmod +x /usr/local/bin/yt-dlp
+          fi
+          yt-dlp --version
+          node --version || true
+
+      - name: Install FFmpeg (${{ inputs.ffmpeg_engine }})
+        env:
+          ENGINE: ${{ inputs.ffmpeg_engine }}
+          PPA_NAME: ${{ inputs.ppa_name }}
+        run: |
+          set -e
+          install_btbn() {
+            local pattern="$1"
+            echo "Mencari build BtbN GPL ($pattern)..."
+            local url=""
+            url=$(python3 -c 'import sys, requests; pat=sys.argv[1]; r=requests.get("https://api.github.com/repos/BtbN/FFmpeg-Builds/releases/tags/latest", timeout=20); assets=r.json().get("assets", []) if r.status_code==200 else []; cands=[a["browser_download_url"] for a in assets if "linux64-gpl" in a["name"] and "shared" not in a["name"] and a["name"].endswith(".tar.xz")]; print(next((c for p in [pat,"n9.","n8.","n7.1","master-latest"] for c in cands if p in c), ""))' "$pattern")
+            if [ -z "$url" ]; then
+              url="https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz"
+            fi
+            echo "Mengunduh FFmpeg Static Build GPL: $url"
+            curl -fsSL "$url" -o /tmp/ffmpeg.tar.xz
+            mkdir -p /tmp/ffmpeg_ext
+            tar -xf /tmp/ffmpeg.tar.xz -C /tmp/ffmpeg_ext --strip-components=1
+            sudo mv /tmp/ffmpeg_ext/bin/ffmpeg /usr/local/bin/ffmpeg
+            sudo mv /tmp/ffmpeg_ext/bin/ffprobe /usr/local/bin/ffprobe
+            sudo chmod +x /usr/local/bin/ffmpeg /usr/local/bin/ffprobe
+            rm -rf /tmp/ffmpeg.tar.xz /tmp/ffmpeg_ext
+          }
+
+          if [ "$ENGINE" = "ppa" ]; then
+            echo "Mencoba instalasi PPA: $PPA_NAME"
+            if sudo apt-get install -y -qq software-properties-common && sudo add-apt-repository -y "$PPA_NAME" && sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg; then
+              echo "PPA FFmpeg berhasil dipasang."
+            else
+              echo "PPA gagal, otomatis fallback ke BtbN Static Build GPL..."
+              install_btbn "n9.1" || sudo apt-get install -y -qq ffmpeg
+            fi
+          elif [ "$ENGINE" = "btbn_7.1" ]; then
+            install_btbn "n7.1" || sudo apt-get install -y -qq ffmpeg
+          elif [ "$ENGINE" = "btbn_master" ]; then
+            install_btbn "master-latest" || sudo apt-get install -y -qq ffmpeg
+          else
+            install_btbn "n9.1" || sudo apt-get install -y -qq ffmpeg
+          fi
+
+          ffmpeg -version | head -n 2
+          ffprobe -version | head -n 1
+
+      - name: Run HasProject Watchdog Engine
+        env:
+          GIST_ID: ${{ inputs.gist_id }}
+          APP_SECRET: ${{ secrets.APP_SECRET }}
+          GIST_TOKEN: ${{ secrets.GIST_TOKEN }}
+        run: |
+          if [ -z "$APP_SECRET" ]; then
+            echo "::error::Secret APP_SECRET belum diatur di Settings -> Secrets and variables -> Actions!"
+            exit 1
+          fi
+          python3 -u scripts/watchdog.py
