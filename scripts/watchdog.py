@@ -221,6 +221,40 @@ def normalize_cloud_url(url):
     return url
 
 
+_FFMPEG_CAPS_CACHE = None
+
+
+def probe_ffmpeg_caps():
+    """Detect supported HLS demuxer & FIFO muxer flags on the installed FFmpeg build."""
+    global _FFMPEG_CAPS_CACHE
+    if _FFMPEG_CAPS_CACHE is not None:
+        return _FFMPEG_CAPS_CACHE
+    caps = {"hls_persistent": False, "hls_multiple": False, "hls_live_start": False, "hls_max_reload": False, "fifo_muxer": False}
+    try:
+        r = subprocess.run(["ffmpeg", "-hide_banner", "-h", "demuxer=hls"], capture_output=True, text=True, timeout=10)
+        out = (r.stdout or "") + (r.stderr or "")
+        caps["hls_persistent"] = "http_persistent" in out
+        caps["hls_multiple"] = "http_multiple" in out
+        caps["hls_live_start"] = "live_start_index" in out
+        caps["hls_max_reload"] = "max_reload" in out
+    except Exception:
+        pass
+    try:
+        r2 = subprocess.run(["ffmpeg", "-hide_banner", "-h", "muxer=fifo"], capture_output=True, text=True, timeout=10)
+        out2 = (r2.stdout or "") + (r2.stderr or "")
+        caps["fifo_muxer"] = "fifo_format" in out2 and "drop_pkts_on_overflow" in out2
+    except Exception:
+        pass
+    _FFMPEG_CAPS_CACHE = caps
+    return caps
+
+
+def is_hls_url(path):
+    low = str(path or "").lower()
+    clean = low.split("?")[0]
+    return clean.endswith(".m3u8") or ".m3u8" in low or "hls_playlist" in low or "hls_chunklist" in low
+
+
 def is_http_url(path):
     return str(path).lower().startswith(("http://", "https://"))
 
@@ -529,12 +563,28 @@ def compute_canvas_size(cfg, primary_probe):
     return even_int(w), even_int(h)
 
 
-def add_input_flags(cmd, path_or_url, is_live, loop_vod, headers_dict, reconnect_enabled):
+def add_input_flags(cmd, path_or_url, is_live, loop_vod, headers_dict, reconnect_enabled, dry_run=False):
     http = is_http_url(path_or_url)
+    hls = http and is_hls_url(path_or_url)
+    caps = {"hls_persistent": True, "hls_multiple": True, "hls_live_start": True, "hls_max_reload": True, "fifo_muxer": True} if dry_run else probe_ffmpeg_caps()
+
+    cmd += ["-fflags", "+genpts+discardcorrupt"]
+    if is_live:
+        cmd += ["-analyzeduration", "3000000", "-probesize", "3000000"]
+
     if http:
         hstr = build_header_string(headers_dict)
         if hstr:
             cmd += ["-headers", hstr]
+        if hls:
+            if caps["hls_persistent"]:
+                cmd += ["-http_persistent", "1"]
+            if caps["hls_multiple"]:
+                cmd += ["-http_multiple", "1"]
+            if is_live and caps["hls_live_start"]:
+                cmd += ["-live_start_index", "-1"]
+            if is_live and caps["hls_max_reload"]:
+                cmd += ["-max_reload", "10"]
         if reconnect_enabled:
             cmd += [
                 "-reconnect", "1",
@@ -736,12 +786,12 @@ def prepare_and_build_ffmpeg(cfg, text_syncer, progress_path, dry_run=False):
     bg_aud_in_map = {}
 
     for idx, (v, rv, pv) in enumerate(resolved_videos):
-        add_input_flags(cmd, rv["url"], rv["is_live"], bool(v.get("loop", True)), rv["headers"], reconnect_enabled)
+        add_input_flags(cmd, rv["url"], rv["is_live"], bool(v.get("loop", True)), rv["headers"], reconnect_enabled, dry_run=dry_run)
         vid_in_map[idx] = input_idx
         input_idx += 1
 
         if idx in video_sep_audios:
-            add_input_flags(cmd, video_sep_audios[idx], rv["is_live"], bool(v.get("loop", True)), rv["headers"], reconnect_enabled)
+            add_input_flags(cmd, video_sep_audios[idx], rv["is_live"], bool(v.get("loop", True)), rv["headers"], reconnect_enabled, dry_run=dry_run)
             sep_aud_in_map[idx] = input_idx
             input_idx += 1
 
@@ -751,7 +801,7 @@ def prepare_and_build_ffmpeg(cfg, text_syncer, progress_path, dry_run=False):
         input_idx += 1
 
     for idx, (au, ra) in enumerate(valid_bg_audios):
-        add_input_flags(cmd, ra["url"], ra["is_live"], bool(au.get("loop", True)), ra["headers"], reconnect_enabled)
+        add_input_flags(cmd, ra["url"], ra["is_live"], bool(au.get("loop", True)), ra["headers"], reconnect_enabled, dry_run=dry_run)
         bg_aud_in_map[idx] = input_idx
         input_idx += 1
 
@@ -923,9 +973,24 @@ def prepare_and_build_ffmpeg(cfg, text_syncer, progress_path, dry_run=False):
         abr_val = "128k" if abr == "source" else (abr if str(abr).endswith("k") else f"{abr}k")
         cmd += ["-c:a", "aac", "-b:a", abr_val, "-ar", "44100", "-ac", "2"]
 
-    # Output target(s)
+    # Output target(s) with non-blocking FIFO thread buffer to prevent RTMP stalls from expiring HLS segments
+    caps = {"fifo_muxer": True} if dry_run else probe_ffmpeg_caps()
+    cmd += ["-max_muxing_queue_size", "2048", "-avoid_negative_ts", "make_zero"]
     if len(targets) == 1:
-        cmd += ["-flvflags", "no_duration_filesize", "-f", "flv", targets[0]]
+        if caps.get("fifo_muxer"):
+            cmd += [
+                "-flags", "+global_header",
+                "-f", "fifo",
+                "-fifo_format", "flv",
+                "-format_opts", "flvflags=no_duration_filesize",
+                "-queue_size", "1024",
+                "-drop_pkts_on_overflow", "1",
+                "-attempt_recovery", "1",
+                "-recovery_wait_time", "1",
+                targets[0],
+            ]
+        else:
+            cmd += ["-flvflags", "no_duration_filesize", "-f", "flv", targets[0]]
     else:
         tee_entries = [f"[f=flv:onfail=ignore]{escape_tee_url(u)}" for u in targets]
         cmd += ["-flags", "+global_header", "-f", "tee", "|".join(tee_entries)]
